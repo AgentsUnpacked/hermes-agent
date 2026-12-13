@@ -772,3 +772,99 @@ class TestSyncBackLinkMembers:
         mgr = _make_manager(tmp_path, mapping, bulk_download_fn=self._tar_of(*members))
         mgr.sync_back(hermes_home=tmp_path / ".hermes")
         self._assert_only_regular_bytes_applied(tmp_path, marker, a, b)
+
+
+def test_sync_back_resolves_mapping_host_paths_linearly_not_quadratically(tmp_path, monkeypatch):
+    """Regression for #168885: sync_back apply phase must be O(staged + mapping), not
+    O(staged * mapping) Path.resolve() calls when many unmapped remote files are staged."""
+    import terminal_backends.file_sync as fs_mod
+
+    skills_dir = tmp_path / "skills"
+    skills_dir.mkdir()
+    num_mapping = 120
+    num_unmapped_staged = 120
+
+    mapping = []
+    for i in range(num_mapping):
+        f = skills_dir / f"s{i}.md"
+        f.write_text(f"skill-{i}", encoding="utf-8")
+        mapping.append(SyncEntry(str(f), f"/root/.hermes/skills/s{i}.md"))
+
+    # Remote archive contains 1 modified mapped file + 120 unmapped cache files
+    remote_files = {"root/.hermes/skills/s0.md": b"updated-skill-0"}
+    for j in range(num_unmapped_staged):
+        remote_files[f"root/.hermes/cache/pruned/item_{j}.txt"] = f"cache-{j}".encode()
+
+    mgr = _make_manager(tmp_path, mapping, bulk_download_fn=_make_download_fn(remote_files))
+
+    resolve_calls = 0
+    real_resolve = fs_mod._resolve_host_path_str
+
+    def counting_resolve(host_path: str) -> str:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return real_resolve(host_path)
+
+    monkeypatch.setattr(fs_mod, "_resolve_host_path_str", counting_resolve)
+    mgr.sync_back(hermes_home=tmp_path / ".hermes")
+
+    assert (skills_dir / "s0.md").read_bytes() == b"updated-skill-0"
+    # On base this runs ~120 * 120 = 14,400+ calls; linear indexing must stay O(mapping + applied).
+    assert resolve_calls <= num_mapping + 20, (
+        f"Expected O(mapping) host-path resolves (<= {num_mapping + 20}), got {resolve_calls}"
+    )
+
+
+def test_sync_back_index_matches_linear_reference_oracle():
+    """Differential oracle (#168885): _SyncBackIndex.resolve_or_infer must return the exact
+    same SyncEntry as the linear _resolve_host_path / _infer_host_path reference across
+    arbitrary directory nestings, duplicate keys, skill paths, and upload-only entries."""
+    from hypothesis import given, strategies as st
+    from terminal_backends.file_sync import FileSyncManager, _SyncBackIndex, _resolve_host_path_str
+
+    seg = st.sampled_from(["a", "b", "sub", "skills", "cache", "deep"])
+    rel_dir = st.lists(seg, min_size=1, max_size=4)
+    fname = st.sampled_from(["x.md", "y.md", "new.txt", "auth.json"])
+
+    @st.composite
+    def _entry_st(draw):
+        dirs = draw(rel_dir)
+        name = draw(fname)
+        host_path = f"/tmp/hermes-oracle-host/{'/'.join(dirs)}/{name}"
+        remote_path = f"/root/.hermes/{'/'.join(dirs)}/{name}"
+        skill_path = f"{'/'.join(dirs)}/{name}" if draw(st.booleans()) else None
+        return SyncEntry(host_path, remote_path, skill_path)
+
+    @st.composite
+    def _query_st(draw):
+        dirs = draw(rel_dir)
+        name = draw(fname)
+        return f"/root/.hermes/{'/'.join(dirs)}/{name}"
+
+    mgr = FileSyncManager(
+        get_files_fn=list,
+        upload_fn=lambda _h, _r: None,
+        delete_fn=lambda _p: None,
+    )
+
+    @given(
+        mapping=st.lists(_entry_st(), min_size=0, max_size=15),
+        upload_only_flags=st.lists(st.booleans(), min_size=15, max_size=15),
+        queries=st.lists(_query_st(), min_size=1, max_size=10),
+    )
+    def _check(mapping, upload_only_flags, queries):
+        upload_only = {
+            _resolve_host_path_str(entry.host_path)
+            for entry, is_uo in zip(mapping, upload_only_flags)
+            if is_uo
+        }
+        index = _SyncBackIndex.build(mapping, upload_only)
+        for remote_path in queries:
+            expected = (
+                mgr._resolve_host_path(remote_path, mapping)
+                or mgr._infer_host_path(remote_path, mapping, upload_only_host_paths=upload_only)
+            )
+            actual = index.resolve_or_infer(remote_path)
+            assert actual == expected, (remote_path, mapping, upload_only, actual, expected)
+
+    _check()
